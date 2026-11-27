@@ -1,0 +1,17 @@
+{
+  "vault-boundary-pep": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "read_file|write_file|edit_file|run_command|execute_hold_payment|confirm_order",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".venv\\Scripts\\python.exe .agents/hooks/pep_gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
