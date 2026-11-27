@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": ".venv\\Scripts\\python.exe .agents/hooks/pep_gate.py",
+            "command": "C:\\Users\\ASUS\\AppData\\Local\\Programs\\Python\\Python312\\python.exe C:\\Users\\ASUS\\bookit\\.agents\\hooks\\pep_gate.py",,
             "timeout": 5
           }
         ]
