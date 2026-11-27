@@ -1,15 +1,22 @@
 """Personal Agent (PA): isolated per-user agent loop with zero network tools."""
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
+from ai.models.schemas import (
+    ItineraryExplanation,
+    PreferenceExtraction,
+)
+from ai.runtime.model_gateway import ModelGateway
 from contracts.models import (
     BlindedScorePayload,
     CandidateItinerary,
     ConsentDecision,
     Disclosure,
     FieldAnswer,
+    FieldCategory,
     MemoryItem,
+    MemoryTier,
     OpaqueHint,
     PreferenceProposal,
     PreferenceQuery,
@@ -22,6 +29,13 @@ from contracts.models import (
 )
 from gate.gate import AuditLog, gate
 from gate.policy import DisclosurePolicy
+from memory.semantic_retrieval import RetrievalFilter, SemanticMemoryRetriever
+from pa.intelligence import (
+    build_clarifications,
+    detect_contradictions_and_overrides,
+    explain_itinerary,
+    extract_preferences,
+)
 from vault.store import TieredMemoryVault
 
 SYSTEM_PROMPT = (
@@ -73,12 +87,16 @@ class PersonalAgent:
         policy: DisclosurePolicy,
         audit_log: AuditLog,
         drafter: Optional[DrafterFn] = None,
+        model_gateway: Optional[ModelGateway] = None,
+        semantic_retriever: Optional[SemanticMemoryRetriever] = None,
     ) -> None:
         self.agent_id = agent_id
         self.vault = vault
         self.policy = policy
         self.audit_log = audit_log
         self._drafter = drafter or _default_local_drafter
+        self.model_gateway = model_gateway
+        self.semantic_retriever = semantic_retriever
 
     @staticmethod
     def wrap_untrusted(text: str) -> str:
@@ -273,3 +291,125 @@ class PersonalAgent:
             option_id=option_id,
             decision="approve" if approve else "reject",
         )
+
+    def _retrieve_authorized(
+        self,
+        fields: list[str],
+        query_text: str,
+        trip_id: Optional[str] = None,
+    ) -> list[MemoryItem]:
+        if self.semantic_retriever is not None:
+            return self.semantic_retriever.retrieve(
+                principal_id=self.agent_id,
+                query_text=query_text,
+                fields=fields,
+                flt=RetrievalFilter(top_k=12, max_tokens=1500, exclude_secret=True),
+                trip_id=trip_id,
+            )
+        return self.vault.query(
+            principal_id=self.agent_id,
+            fields=fields,
+            query_text=query_text,
+            trip_id=trip_id,
+            top_k=12,
+            max_tokens=1500,
+        )
+
+    def understand_user_input(
+        self,
+        user_text: str,
+        trip_id: str = "current_trip",
+    ) -> dict[str, Any]:
+        """Extract preferences, detect contradictions/overrides, and generate clarifications."""
+        fields = ["budget", "dates", "diet", "mobility", "interests", "dealbreakers"]
+        memories = self._retrieve_authorized(fields=fields, query_text=user_text, trip_id=trip_id)
+        batch, used_fallback = extract_preferences(
+            gateway=self.model_gateway,
+            user_id=self.agent_id,
+            user_text=user_text,
+            memories=memories,
+        )
+        contradictions, overrides = detect_contradictions_and_overrides(
+            user_id=self.agent_id,
+            trip_id=trip_id,
+            extractions=batch.extractions,
+            existing_memories=memories,
+            user_text=user_text,
+        )
+        # Store temporary trip overrides ONLY in WORKING memory (never overwrite durable SEMANTIC)
+        for ov in overrides:
+            self.vault.put(
+                self.agent_id,
+                MemoryItem(
+                    id=f"temp-{trip_id}-{ov.attribute}",
+                    owner_id=self.agent_id,
+                    tier=MemoryTier.WORKING,
+                    field=ov.attribute,
+                    category=FieldCategory.GENERAL,
+                    text=f"Trip override: {ov.temporary_trip_value}",
+                    structured_value=ov.temporary_trip_value,
+                    sensitivity=Sensitivity.PERSONAL,
+                    source="trip_temporary",
+                ),
+            )
+        clarifications = build_clarifications(
+            existing_memories=memories,
+            contradictions=contradictions,
+            batch_clarifications=batch.clarifications,
+        )
+        return {
+            "extractions": batch.extractions,
+            "contradictions": contradictions,
+            "overrides": overrides,
+            "clarifications": clarifications,
+            "used_fallback": used_fallback,
+        }
+
+    def confirm_and_store_extraction(
+        self,
+        extraction: PreferenceExtraction,
+        owner_confirmed: bool = False,
+    ) -> MemoryItem:
+        """Persist an extracted preference ONLY if confirmation rules are satisfied."""
+        if extraction.requires_confirmation and not owner_confirmed:
+            raise PermissionError(
+                f"CONFIRMATION REQUIRED: Extraction '{extraction.attribute}' requires owner confirmation."
+            )
+        try:
+            cat = FieldCategory(extraction.category)
+        except ValueError:
+            cat = FieldCategory.GENERAL
+
+        tier = (
+            MemoryTier.WORKING
+            if extraction.source_type == "temporary_trip_preference"
+            else MemoryTier.SEMANTIC
+        )
+        item = MemoryItem(
+            id=f"ext-{self.agent_id}-{extraction.attribute}",
+            owner_id=self.agent_id,
+            tier=tier,
+            field=extraction.attribute if extraction.attribute in {"budget", "dates", "diet", "mobility", "interests", "dealbreakers"} else extraction.category,
+            category=cat,
+            text=f"{extraction.attribute}: {extraction.normalized_value}",
+            structured_value=extraction.normalized_value,
+            preference_tier=PreferenceTier.PREFER,
+            sensitivity=extraction.sensitivity_level,
+            confidence=extraction.confidence,
+            source="user" if owner_confirmed or extraction.source_type == "explicit_instruction" else "inferred",
+        )
+        self.vault.put(self.agent_id, item, owner_approved=owner_confirmed)
+        return item
+
+    def explain_candidate(
+        self,
+        candidate: CandidateItinerary,
+        trip_id: Optional[str] = None,
+    ) -> tuple[ItineraryExplanation, bool]:
+        """Generate a fact-grounded explanation for a CandidateItinerary."""
+        memories = self._retrieve_authorized(
+            fields=["budget", "diet", "mobility", "interests", "dealbreakers"],
+            query_text=candidate.title,
+            trip_id=trip_id,
+        )
+        return explain_itinerary(self.model_gateway, self.agent_id, candidate, memories)
