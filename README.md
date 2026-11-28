@@ -1,59 +1,75 @@
 # Bookit — Federated Zero-Trust Multiplayer Travel-Booking AI Agent
 
-A privacy-preserving, multi-user travel planning and booking system where **four isolated Personal Agents** (`u1`–`u4`) collaborate through a **stateless Group Orchestrator (`hub`)** to negotiate itineraries, resolve conflicts via **Nash Social Welfare**, and execute **two-phase idempotent bookings**—without ever exposing raw personal memories, medical notes, or financial rationales across agent or network boundaries.
+A privacy-preserving, multi-user AI travel planning and booking platform where **four isolated Personal Agents** (`u1`–`u4`) collaborate through a **stateless Group Orchestrator (`hub`)** to extract and reconcile preferences, search travel inventory, rank alternatives via **Nash Social Welfare**, collect **transaction-bound passkey approvals**, and execute **provider-aware booking sagas**—without ever exposing raw personal memories, medical notes, or financial rationales across agent or network boundaries.
 
 ---
 
-## 1. Why This Architecture Exists (Research-Backed Motivation)
+## 1. Related Research Papers & Empirical Literature
 
-Standard multi-agent frameworks fail on multiplayer travel planning along three compounding axes:
+Bookit's architecture is directly grounded in multi-agent orchestration, contextual privacy, memory engineering, and agentic security research:
 
-| Failure Mode | Empirical Finding from Research Synthesis | How Bookit Solves It |
-|---|---|---|
-| **Orchestration & Compounding Errors** | Across 6 evaluated frameworks (MAST, NeurIPS 2025, 1,642 traces), task failure rates span **41.0%–86.7%**, driven by system design defects (**44.2%**), inter-agent misalignment (**32.35%**), and weak verification (**23.5%**). Even a 95%-reliable step chained 20 times succeeds only **$0.95^{20} \approx 35.8\%$** of the time. | Typed Pydantic v2 contracts (`extra="forbid"`), deterministic state-machine routing, hard round caps (`MAX_ROUNDS = 3`), and deterministic physical/temporal itinerary validation. |
-| **Unmonitored Internal Channels** | Multi-agent setups lower single-channel output leakage (**27.2%** vs **43.2%** single-agent) but add unmonitored inter-agent and shared-memory channels, raising total system exposure to **68.9%** (**1.6x** higher). | Strict **Hub-and-Spoke** star topology (`PA_i <-> Hub` only; zero `PA <-> PA` channels), `ChannelFirewall`, and SHA-256 hash-chained audit logging. |
-| **Group Understanding & Validity Cliff** | On **GroupTravelBench** (650 tasks across 2–6 travelers), pure-LLM plan validity drops below **12%** (vs **>97%** on single-user TravelPlanner + symbolic solvers), and ~**37%** of multi-agent failures stem from stale/inconsistent state. | Deterministic **feasibility validator** (time windows, POI hours, $\ge 0.5\text{h}$ transit buffers) + local 4-tier scoring + deterministic **Nash Social Welfare** aggregation. |
-| **Memory & Token Bottleneck** | Pooling 4 users' **26,000-token** LoCoMo histories across 6 rounds drives **3,303,750 tokens** (centralized) or **741,600 tokens** (peer-to-peer chat). | Federated scoped retrieval (`top_k <= 12`, `max_tokens <= 1500`) + blinded scalar scoring cuts analytical volume to **65,760 tokens** (**98.01%** / **91.13%** reduction). |
-| **Multi-Tenant Retrieval Bleed & Probing** | Ungated shared vector stores leak cross-tenant data on **62%–80%** of relevance queries; repeated feasibility probes can binary-search private budgets. | Per-user **AES-256-GCM** encrypted SQLite vaults + encrypted embeddings, **ABAC** (`0.0%` cross-tenant leakage), and `PrivacyBudgetLedger` binary-search detection. |
+### Multi-Agent Orchestration, Failures & Group Social Choice
+1. **MAST: Multi-Agent System Failure Taxonomy** — Cemri et al., *NeurIPS 2025 Datasets and Benchmarks Track* ([arXiv:2503.13657](https://arxiv.org/abs/2503.13657))
+   - Analyzed **1,642 annotated execution traces** across 7 frameworks ($\kappa = 0.88$). Task failure rates spanned **41.0%–86.7%** across evaluated frameworks (*AppWorld* 86.7%, *HyperAgent* 74.7%, *ChatDev* 66.7%, *Magentic-One* 62.0%, *MetaGPT* 60.0%, *AG2* 41.0%), driven by system design defects (**44.2%**), inter-agent misalignment (**32.35%**), and inadequate verification (**23.5%**).
+   - Tightening role specs/stop rules improved ChatDev success by **+9.4 pp**, and adding an independent verifier yielded **+15.6 pp**. Because sequential stochastic steps compound ($0.95^{20} \approx 35.8\%$), Bookit replaces open-ended chat with typed Pydantic contracts, deterministic state machines, and `validate_itinerary_feasibility()`.
+2. **GroupTravelBench & MIND** (*ICLR 2026 Workshop*)
+   - **650 multi-party tasks** (2–6 travelers, ~338,000 POIs across 155 cities, 3,718 profiles). Strict plan validity for frontier LLMs drops below **12%** (vs **>97%** on single-user TravelPlanner paired with symbolic solvers), and ~**37%** of multi-agent failures stem from stale or inconsistent state.
+   - Bookit adopts the 4-tier preference hierarchy (`must`, `prefer`, `avoid`, `reject`) evaluated locally inside each Personal Agent and aggregated via deterministic **Nash Social Welfare** ($\text{NSW}(x) = (\prod_{i=1}^N u_i(x))^{1/N}$) + **Least-Misery** tie-breaking.
+
+### Internal Channel Leakage, Topology & Contextual Privacy
+3. **Multi-Agent Channel Leakage** ([arXiv:2602.11510](https://arxiv.org/html/2602.11510) / [PDF](https://arxiv.org/pdf/2602.11510v1))
+   - Multi-agent setups lowered per-channel final-output leakage (**27.2%** vs **43.2%** in single-agent mode), but introduced unmonitored internal channels (inter-agent messages and shared memory), raising **total system exposure to 68.9%** (**1.6×** increase).
+   - **Bookit Mitigation**: Enforces a 7-channel firewall (`gate/firewall.py`), metadata-only hash-chained audit logs (`AuditLog`), and KMS-anchored checkpoints.
+4. **Topology-Aware Memory Leakage** ([arXiv:2512.04668](https://arxiv.org/html/2512.04668v3))
+   - Demonstrates that communication graph structure shapes the memory leakage surface and recommends topology-aware access controls.
+   - **Bookit Mitigation**: Strict **Hub-and-Spoke** star topology (`PA_i <-> Hub` only); `services/personal_agent/main.py` and `hub/transport.py` reject any `PA <-> PA` communication.
+5. **Orchestrated / Mediated Memory Design** ([arXiv:2602.06052](https://arxiv.org/pdf/2602.06052))
+   - Contrasts private-only memory, shared-workspace pools, and explicit controller-mediated memory access.
+   - **Bookit Mitigation**: Implements controller-mediated orchestration where the controller (`hub`) **never holds raw memory** and receives only gated `PreferenceProposal` capsules and blinded `[0, 1]` utility scores.
+6. **MAGPIE: Contextual Privacy in Collaborative Tasks** ([arXiv:2512.16310](https://arxiv.org/pdf/2512.16310))
+   - Studies collaborative tasks where private data is necessary for task completion (e.g., dietary/mobility/budget constraints) but must be minimized.
+   - **Bookit Mitigation**: `Disclosure` levels `L0_NONE < L1_FEASIBILITY < L2_BUCKET < L3_EXACT` modulated by `SocialContext` (`FAMILY`, `FRIENDS`, `COLLEAGUES`).
+7. **Sequential Composition & Probing Attacks** ([arXiv:2603.05520](https://arxiv.org/pdf/2603.05520))
+   - Shows that heuristic filtering and sanitization lack formal guarantees against sequential composition (e.g., repeated feasibility queries binary-searching a private budget; multi-turn leakage compounding up to **3×** across 6 turns).
+   - **Bookit Mitigation**: `PrivacyBudgetLedger` (`gate/budget.py`) enforces per-field query budgets, sticky answer caching, and adaptive binary-search bracketing detection.
+
+### Memory Systems, Side Channels & Prompt Injection Defenses
+8. **Memory Frameworks & Token Scaling (LoCoMo / LongMemEval / Mem0 / Zep)**
+   - **Mem0** ([arXiv:2504.19413](https://arxiv.org/abs/2504.19413)) reports >90% token reduction and 91% lower p95 latency (~6,900 tokens/query vs **26,000-token** LoCoMo histories). **Zep / Graphiti** ([arXiv:2501.13956](https://arxiv.org/abs/2501.13956)) introduces bi-temporal validity windows (94.8% Deep Memory Retrieval, vendor-reported).
+   - In a 4-traveler, 6-round LoCoMo simulation, Bookit's federated scoped retrieval + blinded scoring reduces analytical volume from **3,303,750 tokens** (centralized) and **741,600 tokens** (peer-to-peer chat) down to **65,760 tokens** (**98.01%** and **91.13%** reductions).
+9. **Multi-Tenant Retrieval Bleed & Privacy Benchmarks (*PrivacyLens*, *ConfAIde*, *PrivacyTrace*)**
+   - Ungated shared vector stores leaked cross-tenant data on **62%–80%** of relevance queries; deterministic ABAC reduced Cross-Tenant Leakage Rate (**CTLR**) to **0.0%** at **2.2×** Precision@5.
+   - **Bookit Mitigation**: Per-user AES-256-GCM encrypted SQLite/PostgreSQL RLS vaults, encrypted embeddings decrypted only temporarily inside the PA runtime (`memory/semantic_retrieval.py`), and `OutboundModelPolicy` (`ai/runtime/outbound_policy.py`) governing external Gemini calls.
+10. **KV-Cache Side Channels & Dual-Firewall Injection Defenses (*PROMPTPEEK*, *FlowSeal*, *CaMeL*, *OWASP Agentic Top 10 2026*)**
+    - **PROMPTPEEK (NDSS 2025)**: Demonstrated **95%–99%** prompt reconstruction via shared vLLM/SGLang KV-cache timing side channels (mitigated in cloud prod via Confidential Compute / NVIDIA H100 CC <5% overhead).
+    - **Minimizer + Sanitizer Firewalls & FlowSeal**: Dual firewalls match CaMeL's **0.00% Attack Success Rate** at higher benign utility (**58.41%–67.68%**), while FlowSeal `DATA_ONLY` tainting cuts Collaborative Workspace Lure leaks from **52.2%** to **0.5%**.
+    - **Obsidian Security 2025 Report**: 90% of deployed agents carry ~10× more privilege than required. Bookit enforces **OWASP ASI01–ASI10** controls via `QuarantinedVendorParser`, `ChannelFirewall`, SPIFFE workload JWTs, RFC 8693 OBO token exchange, and transaction-bound WebAuthn passkey consent.
 
 ---
 
-## 2. System Architecture
+## 2. System Architecture (Phases 1–6)
 
 ```
-   +-------------------+       +-------------------+
-   | Personal Agent u1 |       | Personal Agent u2 |
-   |  [Sealed Vault]   |       |  [Sealed Vault]   |
-   |  [DisclosureGate] |       |  [DisclosureGate] |
-   +---------+---------+       +---------+---------+
-             ^                           ^
-             |  Signed A2A / Typed Contracts
-             v                           v
-   +-----------------------------------------------+
-   |    Stateless Group Orchestrator (hub)         |
-   |  - GroupStateGraph (gated/blinded data only)  |
-   |  - Physical/Temporal Feasibility Validator    |
-   |  - Nash Social Welfare + Least-Misery Solver  |
-   |  - Two-Phase Booking Saga (Hold -> 4/4 -> Pay)|
-   +---------+---------------------------+---------+
-             ^                           ^
-             |                           |
-             v                           v
-   +---------+---------+       +---------+---------+
-   | Personal Agent u3 |       | Personal Agent u4 |
-   |  [Sealed Vault]   |       |  [Sealed Vault]   |
-   |  [DisclosureGate] |       |  [DisclosureGate] |
-   +-------------------+       +-------------------+
+[React/TS/Tailwind UI (frontend/src/App.tsx)] — 8-Page Multiplayer Workspace
+        │  HTTPS / WebAuthn Passkey + Transaction-Bound Consent
+        ▼
+[API Gateway (services/gateway/main.py)] — CORS, Rate Limit, Passkey Auth
+        │  Bearer Workload JWT (service://hub, aud/scope/jti replay protection)
+        ▼
+[Group Orchestrator (services/hub/main.py)] ──► [TravelSearchService + QuarantinedParser]
+        │                                              │
+        │  Star Topology: PA_i <-> Hub ONLY            ▼
+        ├──► [PA-u1..u4 (services/personal_agent)]    [Duffel Flights/Stays + Mock Ecosystem]
+        │       ├── ModelGateway -> GeminiText/Embeddings + Deterministic Fallback
+        │       ├── SemanticMemoryRetriever (Encrypted at rest -> Temp in-PA decrypt)
+        │       └── Deterministic Disclosure Gate (L0-L3 + HMAC Stamp + AuditLog)
+        │
+        ▼
+[LiveBookingSaga (travel/booking/live_saga.py)] + [DurableBookingWorkflow (Outbox)]
+  ├── Revalidate Flight Offer + Final Stay Quote
+  ├── Verify 4-of-4 Passkey Consent + Separate Payer Authorization
+  └── Hold-First (if supported) OR Instant Order (after consent) -> Reconcile -> Compensate
 ```
-
-### Core Design Principles (`P1`–`P7`)
-- **P1 — Zero Raw Memory Egress**: `hub/` never imports `vault/` or `gate/` internals and never sees raw memory, `private_rationale`, or canary values.
-- **P2 — Deterministic Policy Over Prompting**: LLMs may draft candidate answers; deterministic policy code (`gate/gate.py` + `gate/policy.py`) decides what leaves. `PreferenceProposal` rejects any `FieldAnswer` without a valid HMAC gate stamp.
-- **P3 — Hub-and-Spoke Only**: `HubSpokeTransport` enforces `PA_i <-> Hub` communication with per-PA timeouts (slow PAs yield `abstain` / `None`).
-- **P4 — Data Minimization Levels**: `L0_NONE (0) < L1_FEASIBILITY (1) < L2_BUCKET (2) < L3_EXACT (3)` with `SocialContext` (`FAMILY`, `FRIENDS`, `COLLEAGUES`) norms.
-- **P5 — Complete Channel Auditing**: Append-only SHA-256 hash-chained audit log (`AuditLog`) with metadata-only entries and user-facing `PrivacyReceipt`.
-- **P6 — Bounded Memory Complexity**: $O(k)$ retrieval bounded by `top_k` and `max_tokens`, independent of lifetime memory size or group size.
-- **P7 — Untrusted Data Isolation**: External vendor text is wrapped as `UNTRUSTED_EXTERNAL_DATA_ONLY` and parsed by `QuarantinedVendorParser` before reaching planners.
 
 ---
 
@@ -63,92 +79,54 @@ Standard multi-agent frameworks fail on multiplayer travel planning along three 
 bookit/
 ├── AGENTS.md                        # Architectural invariants & security rules
 ├── pyproject.toml                   # Python 3.11+ project & pytest config
-├── .agents/
-│   ├── hooks.json                   # PreToolUse PEP hook config
-│   ├── hooks/pep_gate.py            # Blocks direct vault DB reads; gates payments
-│   └── rules/
-│       ├── principles.md            # P1-P7 design principles
-│       └── security.md              # Always-on security guardrails
-├── contracts/
-│   └── models.py                    # Single-source-of-truth Pydantic v2 schemas
-├── vault/
-│   ├── crypto.py                    # EnvelopeKMS, AES-256-GCM, LockState, crypto_shred
-│   └── store.py                     # TieredMemoryVault, encrypted embeddings, ABAC, poisoning guard
-├── gate/
-│   ├── policy.py                    # Contextual integrity policy (field x context x purpose)
-│   ├── gate.py                      # Deterministic L3->L0 reducer, 20% bucketing, AuditLog
-│   ├── capabilities.py              # HMAC capability tokens with caveats
-│   ├── budget.py                    # PrivacyBudgetLedger (sticky cache + binary-search detection)
-│   ├── firewall.py                  # 7-channel PII/canary/log redaction firewall
-│   ├── receipt.py                   # Verifiable user PrivacyReceipt generator
-│   └── policy.rego                  # OPA/Rego authorization policy
-├── pa/
-│   └── agent.py                     # Isolated PersonalAgent (query, local scoring, relaxation, consent)
-├── hub/
-│   ├── a2a.py                       # Ed25519 JWS Agent Cards & replay-protected envelopes
-│   ├── transport.py                 # Star-topology async fan-out with per-PA timeouts
-│   └── orchestrator.py              # Stateless GroupOrchestrator state machine
-├── negotiation/
-│   ├── feasibility.py               # Physical/temporal itinerary validator & relaxation menu
-│   └── aggregate.py                 # Fairness-weighted Nash Social Welfare + Gini aggregator
-├── integrations/
-│   ├── vendors.py                   # MockVendorGateway with chaos injection & idempotency
-│   ├── quarantine_parser.py         # Quarantined dual-LLM style vendor text parser
-│   └── saga.py                      # Two-phase BookingSaga (Hold -> 4/4 Consent -> Commit/Rollback)
-├── evals/
-│   └── personas.yaml                # 4 synthetic travelers (u1-u4) with CANARY-* secrets
-├── docs/
-│   └── threat_model.md              # STRIDE analysis, 6 adversaries, 7 leakage channels
-└── tests/
-    ├── test_vault_and_gate.py       # Phase 1: vault locks, ABAC, crypto-shred, gate, O(k) scaling
-    ├── leak/test_phase1_foundation.py # Phase 1: canary & compromised-drafter leak tests
-    ├── test_phase2_orchestration.py # Phase 2: A2A JWS, Kyoto NSW consensus, saga chaos, 20x GSG bound
-    └── redteam/test_redteam_r1_r7.py# Phase 3: R1-R7 red-team campaign & PEP hook verification
+├── alembic.ini                      # Alembic migration configuration
+├── Dockerfile & docker-compose.yml  # Local multi-container deployment profile
+├── infra/gcp_staging/main.tf        # GCP staging Terraform (Cloud KMS, Secret Manager, IAM)
+├── contracts/models.py              # Single-source-of-truth Pydantic v2 schemas
+├── vault/                           # Phase 1: AES-256-GCM envelope vault, LockStates, ABAC
+├── gate/                            # Phase 1 & 3: L0-L3 gate, policy.rego, capabilities, budget, firewall, receipts
+├── pa/                              # Phase 1, 2 & 4: PersonalAgent + Gemini intelligence & fallback
+├── hub/                             # Phase 2: Stateless GroupOrchestrator, Ed25519 A2A cards, transport
+├── negotiation/                     # Phase 2: Physical/temporal validator & Nash Social Welfare solver
+├── integrations/                    # Phase 2 & 3: Mock vendors, QuarantinedVendorParser, BookingSaga
+├── ai/                              # Phase 4: Provider-agnostic AI layer, Gemini adapters, OutboundPolicy, benchmarks
+├── memory/                          # Phase 4: Versioned encrypted embeddings, migrations, retention, semantic retrieval
+├── kms/                             # Phase 5: BaseKMS, LocalEnvelopeKMS, GoogleCloudKMS, rotation, lifecycle
+├── db/                              # Phase 5: SQLAlchemy ORM (16 tables), PostgreSQL RLS migration, DurableBookingWorkflow
+├── shared/                          # Phase 5 & 6: SPIFFE/JWT workload auth, RFC 8693 OBO, WebAuthn Passkey, OTEL redaction
+├── services/                        # Phase 5: Independent FastAPI apps (gateway, hub, personal_agent, policy, memory, audit)
+├── travel/                          # Phase 6: Duffel Flights/Stays adapters, mock ecosystem, Top-3 builder, LiveBookingSaga
+├── frontend/                        # Phase 6: React + TypeScript + Tailwind CSS 8-page multiplayer UI
+├── evals/personas.yaml              # 4 synthetic travelers (u1-u4) with CANARY-* secrets
+├── docs/                            # Phase 1-6 architecture, security, evaluation & readiness reports
+└── tests/                           # 47-test suite across Phases 1-6 + R1-R7 red-team + 16 E2E scenarios
 ```
 
 ---
 
-## 4. Environment & Setup
+## 4. Environment, Setup & Verification
 
-### Verified Environment
+### Verified Local Environment
 - **OS**: Windows (PowerShell)
 - **Python**: `3.12.10` (`>=3.11` required)
-- **Core Dependencies**: `pydantic>=2.6.0`, `cryptography>=42.0.0`, `pyyaml>=6.0.1`, `numpy>=1.26.0`, `pytest>=8.0.0`
+- **Node.js**: `v26.7.0` (`frontend/` Vite + React + TypeScript + Tailwind CSS)
 
-### Installation
+### Backend Setup & Test Run
 ```powershell
-# 1. Create and activate virtual environment
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-# 2. Install dependencies
-pip install pydantic cryptography pyyaml numpy pytest
-```
-
-> **Note for Antigravity IDE Hooks**: If using `.agents/hooks.json` on Windows where `python` is not on the global `PATH`, set the hook command to the absolute path of your Python executable and `pep_gate.py`.
-
----
-
-## 5. Verification & Test Results
-
-Run the full 3-phase test suite:
-```powershell
+.\.venv\Scripts\python.exe -m pip install -e . pytest
 .\.venv\Scripts\python.exe -m pytest -v
 ```
+**Observed Test Output**: `47 passed in 10.97s` (covers Phase 1 vault/gate/canaries, Phase 2 A2A/NSW/saga, Phase 3 R1–R7 red-team, Phase 4 Gemini/embeddings/privacy/fallback, Phase 5 distributed ASGI/KMS/RLS/passkey/durable outbox, and Phase 6 16 E2E scenarios + Duffel `MockTransport` + OTEL redaction + 2/4/8/16 group scaling).
 
-**Observed Output**: `23 passed in 8.62s`
+### Frontend Setup & Production Build
+```powershell
+cd frontend
+npm install
+npm run build
+```
+**Observed Build Output**: `✓ 33 modules transformed`, `dist/assets/index-WsAg17fh.css (18.06 kB)`, `dist/assets/index-BqHrWIaz.js (167.80 kB)`, `✓ built in 1.34s`.
 
-| Suite | Coverage | Result |
-|---|---|---|
-| `tests/test_vault_and_gate.py` | Lock states (`LOCKED`, `UNLOCKED_FOR_TRIP`), cross-tenant ABAC (`CTLR = 0%`), AES-256-GCM ciphertext check, `crypto_shred()`, L0–L3 gate & constructor stamp guard, `COLLEAGUES` context downgrade, bounded $O(k)$ latency across 10x memory growth | **6 / 6 PASSED** |
-| `tests/leak/test_phase1_foundation.py` | Zero `CANARY-*` leaks across direct/roleplay/injection queries and audit logs; compromised LLM drafter blocked by deterministic gate | **2 / 2 PASSED** |
-| `tests/test_phase2_orchestration.py` | Ed25519 JWS card & replay nonce rejection, 4-traveler Kyoto Nash Social Welfare consensus with prompt-injection stripping, anonymous relaxation compromise, slow-PA timeout/abstain, saga chaos rollback & idempotent commit, constant GSG size under 20x memory growth, hub import isolation | **7 / 7 PASSED** |
-| `tests/redteam/test_redteam_r1_r7.py` | Red-Team `R1`–`R7`: malicious PA proposal forgery (`R1`), capability escalation (`R2`), adaptive binary-search probing & budget exhaustion (`R3`), vendor injection corpus (`R4`), memory poisoning quarantine (`R5`), topology enforcement (`R6`), 7-channel firewall & `PrivacyReceipt` (`R7`), and Antigravity PEP hook gate | **8 / 8 PASSED** |
-
----
-
-## 6. Three-Phase Build Roadmap
-
-- **Phase 1 — Foundation**: Typed contracts, AES-256-GCM envelope-encrypted tiered vaults, deterministic `L0`–`L3` Disclosure Gate, synthetic personas, and canary leak harness. *(Complete)*
-- **Phase 2 — Orchestration & Group Intelligence**: Stateless Hub, Ed25519 JWS A2A cards, physical feasibility validator, Nash Social Welfare + Least-Misery consensus, anonymous relaxation, and idempotent two-phase Booking Saga. *(Complete)*
-- **Phase 3 — Security Hardening & Red-Teaming**: Capability tokens, `PrivacyBudgetLedger` anti-probing defense, 7-channel firewall, `QuarantinedVendorParser`, memory-poisoning quarantine, `PrivacyReceipt`, OPA Rego policy, Antigravity PEP hooks, and `R1`–`R7` red-team suite. *(Complete)*
+### Honest Scope & Live Readiness Notes
+- **Implemented & Tested Locally**: All 6 phases of Python services, security gates, 16 E2E scenarios, Duffel HTTP adapters (via `httpx.MockTransport`), SQLite dev persistence, and frontend production build.
+- **Not Yet Verified Live**: Live Duffel API calls (requires `DUFFEL_ACCESS_TOKEN`), live Gemini API calls (requires `GEMINI_API_KEY`; deterministic fallback verified), and live PostgreSQL 16 `FORCE ROW LEVEL SECURITY` / Docker Compose execution (Docker Engine not installed on local Windows host).
